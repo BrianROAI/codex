@@ -34,6 +34,11 @@ impl ExtensionDataInit {
             .map(downcast_data)
     }
 
+    /// Consumes a startup-only attachment before creating the live scope.
+    pub fn remove<T: Any + Send + Sync>(&mut self) -> Option<Arc<T>> {
+        self.entries.remove(&TypeId::of::<T>()).map(downcast_data)
+    }
+
     /// Returns a host-supplied initial attachment without creating a mutable scope.
     pub fn get<T>(&self) -> Option<Arc<T>>
     where
@@ -99,9 +104,64 @@ impl ExtensionData {
     where
         T: Any + Send + Sync,
     {
+        self.insert_arc(Arc::new(value))
+    }
+
+    /// Stores a shared attachment without cloning its contents.
+    pub fn insert_arc<T>(&self, value: Arc<T>) -> Option<Arc<T>>
+    where
+        T: Any + Send + Sync,
+    {
         self.entries()
-            .insert(TypeId::of::<T>(), Arc::new(value))
+            .insert(TypeId::of::<T>(), value)
             .map(downcast_data)
+    }
+
+    /// Stores `value` only when `should_insert` accepts the current attachment.
+    ///
+    /// The predicate and insertion happen while this map is locked, so concurrent
+    /// callers cannot replace a value after checking a stale attachment.
+    pub fn insert_if<T>(&self, value: T, should_insert: impl FnOnce(Option<&T>) -> bool) -> bool
+    where
+        T: Any + Send + Sync,
+    {
+        let mut entries = self.entries();
+        let existing = entries
+            .get(&TypeId::of::<T>())
+            .map(|value| downcast_data::<T>(Arc::clone(value)));
+        if !should_insert(existing.as_deref()) {
+            return false;
+        }
+        entries.insert(TypeId::of::<T>(), Arc::new(value));
+        true
+    }
+
+    /// Returns whether this exact snapshot is still attached, even if a replacement
+    /// could have identical contents.
+    pub fn is_current<T: Any + Send + Sync>(&self, snapshot: &Arc<T>) -> bool {
+        self.get::<T>()
+            .is_some_and(|current| Arc::ptr_eq(&current, snapshot))
+    }
+
+    /// Updates an attachment only while the exact snapshot that produced it is still current.
+    /// Check and write under one lock so a concurrent replacement cannot slip between them.
+    pub fn set_if_current<K: Any + Send + Sync, T: Any + Send + Sync>(
+        &self,
+        snapshot: &Arc<K>,
+        value: Option<T>,
+    ) {
+        let mut entries = self.entries();
+        if !entries
+            .get(&TypeId::of::<K>())
+            .is_some_and(|current| Arc::ptr_eq(snapshot, &downcast_data(Arc::clone(current))))
+        {
+            return;
+        }
+        if let Some(value) = value {
+            entries.insert(TypeId::of::<T>(), Arc::new(value));
+        } else {
+            entries.remove(&TypeId::of::<T>());
+        }
     }
 
     /// Removes and returns the attached value of type `T`, if one exists.

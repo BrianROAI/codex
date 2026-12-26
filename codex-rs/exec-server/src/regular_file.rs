@@ -1,48 +1,50 @@
+use codex_utils_path::RegularFileMode;
+use codex_utils_path::open_regular_file;
 use std::io;
 use std::path::Path;
+use tokio::io::AsyncReadExt;
 
-pub(crate) async fn open(path: &Path) -> io::Result<tokio::fs::File> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    configure_open(&mut options);
-
-    let file = options.open(path).await?;
-    if !is_disk_file(&file) || !file.metadata().await?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path `{}` is not a file", path.display()),
-        ));
-    }
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn configure_open(options: &mut tokio::fs::OpenOptions) {
-    options.custom_flags(libc::O_NONBLOCK);
-}
+use crate::protocol::FsOpenMode;
 
 #[cfg(windows)]
-fn configure_open(options: &mut tokio::fs::OpenOptions) {
-    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+pub(crate) fn is_file_lock_error(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
-    options.security_qos_flags(SECURITY_IDENTIFICATION);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn configure_open(_options: &mut tokio::fs::OpenOptions) {}
-
-#[cfg(windows)]
-fn is_disk_file(file: &tokio::fs::File) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK;
-    use windows_sys::Win32::Storage::FileSystem::GetFileType;
-
-    // SAFETY: `file` owns this handle for the duration of the call.
-    unsafe { GetFileType(file.as_raw_handle() as HANDLE) == FILE_TYPE_DISK }
+    error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+        || error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
 }
 
 #[cfg(not(windows))]
-fn is_disk_file(_file: &tokio::fs::File) -> bool {
-    true
+pub(crate) fn is_file_lock_error(_: &io::Error) -> bool {
+    false
 }
+
+pub(crate) async fn open(path: &Path, mode: FsOpenMode) -> io::Result<tokio::fs::File> {
+    let mode = match mode {
+        FsOpenMode::Read => RegularFileMode::Read,
+        FsOpenMode::Replace => RegularFileMode::Replace,
+    };
+    open_with_mode(path, mode).await
+}
+
+async fn open_with_mode(path: &Path, mode: RegularFileMode) -> io::Result<tokio::fs::File> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        open_regular_file(&path, mode).map(tokio::fs::File::from_std)
+    })
+    .await
+    .map_err(|error| io::Error::other(format!("filesystem task failed: {error}")))?
+}
+
+/// Reads a regular UTF-8 file without following a symlink at its final path component.
+pub async fn read_sensitive_file_to_string(path: &Path) -> io::Result<String> {
+    let mut file = open_with_mode(path, RegularFileMode::ReadNoFollow).await?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).await?;
+    Ok(contents)
+}
+
+#[cfg(test)]
+#[path = "regular_file_tests.rs"]
+mod tests;
